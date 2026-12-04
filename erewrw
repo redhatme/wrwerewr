@@ -1,0 +1,172 @@
+#!/bin/sh
+
+
+SRC_OFFICIAL=ghcr.io/home-assistant/aarch64-hassio-supervisor
+DATA=/mnt/data/supervisor
+STOCK=${WG_STOCK:-/usr/sbin/haos-supervisor}  
+PATCHED=/run/wg-sup-min.sh                    
+LOG=/tmp/wg-sup.log
+NAME=hassio_supervisor
+
+step() { printf '\n\033[36m== %s\033[0m\n' "$*"; }
+ok()   { printf '   \033[32m%s\033[0m\n' "$*"; }
+warn() { printf '   \033[33m%s\033[0m\n' "$*"; }
+err()  { printf '\n\033[31m[错误] %s\033[0m\n' "$*"; }
+
+if [ "$(id -u)" != "0" ]; then
+    err "需要 root 权限。"
+    printf '   做法：浏览器打开 http://<设备IP>:7681 ，等到出现\n'
+    printf '   "Waiting for the Home Assistant CLI to be ready..." 时按 Ctrl+C，\n'
+    printf '   看到 root@homeassistant:/ # 之后，再执行本脚本。\n'
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 1. 版本号 + 系统期望的镜像名
+# ---------------------------------------------------------------------------
+step "1/3 读取 supervisor 版本"
+VER=""
+IMGREPO=""
+if [ -f "$DATA/config.json" ]; then
+    VER=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DATA/config.json" | head -1)
+    IMGREPO=$(sed -n 's/.*"image"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DATA/config.json" | head -1)
+fi
+if [ -z "$VER" ] && [ -f "$DATA/updater.json" ]; then
+    VER=$(sed -n 's/.*"supervisor"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DATA/updater.json" | head -1)
+fi
+[ -n "$VER" ] || VER=2026.11.0
+[ -n "$IMGREPO" ] || IMGREPO="$SRC_OFFICIAL"
+ok "版本 = $VER"
+ok "系统期望的镜像名 = $IMGREPO"
+
+# ---------------------------------------------------------------------------
+# 2. 镜像（只有官方 ghcr.io）
+# ---------------------------------------------------------------------------
+step "2/3 检查 supervisor 镜像"
+if [ "${FORCE:-0}" != "1" ] && docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -qx "$IMGREPO:latest"; then
+    ok "本地已有 $IMGREPO:latest（不重新拉取）"
+    USED_SRC="本地"
+    warn "要强制重拉官方镜像：FORCE=1 再跑一次本脚本"
+else
+    if [ "${FORCE:-0}" = "1" ]; then
+        printf '   FORCE=1：强制从官方 ghcr.io 重新拉取\n'
+        warn "重拉后要重建容器才生效：docker rm -f $NAME 后再跑"
+    else
+        printf '   本地缺镜像，从官方 ghcr.io 拉取（约 500MB，慢的话几分钟）\n'
+    fi
+
+    probe() {
+        command -v curl >/dev/null 2>&1 || return 0
+        code=$(curl -s -o /dev/null -m 6 -w '%{http_code}' "https://$1/v2/" 2>/dev/null)
+        case "$code" in 200|401|403) return 0 ;; *) return 1 ;; esac
+    }
+    dopull() {
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 300 docker pull "$1:$2"
+        else
+            docker pull "$1:$2"
+        fi
+    }
+
+    if ! probe ghcr.io; then
+        err "连不上官方源 ghcr.io。"
+        printf '   先确认这台机器能出网：\n'
+        printf '   curl -sI https://ghcr.io/v2/          # 返回 401/200 属正常\n'
+        printf '   仍不行就看 DNS（/etc/resolv.conf）、路由或 hosts\n'
+        printf '   \n'
+        exit 1
+    fi
+
+    USED_REPO=""
+    USED_TAG=""
+    printf '   尝试 %s:%s\n' "$SRC_OFFICIAL" "$VER"
+    if dopull "$SRC_OFFICIAL" "$VER"; then
+        USED_SRC="官方 ghcr.io"; USED_REPO="$SRC_OFFICIAL"; USED_TAG="$VER"
+    else
+        printf '   :%s 拉不到，再试 :latest\n' "$VER"
+        if dopull "$SRC_OFFICIAL" latest; then
+            USED_SRC="官方 ghcr.io"; USED_REPO="$SRC_OFFICIAL"; USED_TAG="latest"
+        else
+            err "官方源拉取失败。"
+            printf '   排查：\n'
+            printf '   curl -sI https://ghcr.io/v2/                        # 401/200 属正常\n'
+            printf '   docker pull %s:%s     # 手动重试看具体报错\n' "$SRC_OFFICIAL" "$VER"
+         
+            exit 1
+        fi
+    fi
+
+    if [ "$IMGREPO" != "$USED_REPO" ]; then
+        warn "系统找的是 ${IMGREPO}，把官方镜像打成同名标签（纯本地改名，无下载）"
+    fi
+    if docker tag "$USED_REPO:$USED_TAG" "$IMGREPO:latest"; then
+        ok "来源 = ${USED_SRC}（:${USED_TAG}），已打标签 $IMGREPO:latest"
+    else
+        err "打标签失败：$IMGREPO:latest"
+        exit 1
+    fi
+fi
+
+ARCH=$(docker image inspect -f '{{.Architecture}}' "$IMGREPO:latest" 2>/dev/null)
+if [ -n "$ARCH" ]; then
+    if [ "$ARCH" = "arm64" ]; then
+        ok "镜像架构 = arm64 ✓"
+    else
+        warn "镜像架构 = ${ARCH}（不是 arm64，可能拉错了平台）"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 3. 启动（现场补丁 → 起容器 → 等 Up）
+# ---------------------------------------------------------------------------
+step "3/3 启动 $NAME"
+
+if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME"; then
+    ok "容器已在运行，跳过启动"
+elif docker inspect "$NAME" >/dev/null 2>&1; then
+    # 容器存在只是停了：直接 start，不用重建
+    printf '   容器已存在但未运行，直接 docker start …\n'
+    docker start "$NAME" >/dev/null 2>&1 && ok "已 start 已有容器"
+else
+    # 容器不存在 → 必须用补丁版脚本创建，否则会崩在 wgsys sync
+    if [ ! -s "$STOCK" ]; then
+        err "找不到系统启动脚本 $STOCK"
+        exit 1
+    fi
+    sed -e 's|^wgsys sync.*|true # wgmin: wgsys sync 报 illegal base64，退出 99|' \
+        -e 's|^wgext running-fix.*|true # wgmin|' "$STOCK" > "$PATCHED"
+    if [ -s "$PATCHED" ]; then
+        chmod +x "$PATCHED"
+        ok "已现场生成补丁副本 ${PATCHED}）"
+        RUN="$PATCHED"
+    else
+        warn "补丁副本生成失败，只能用原脚本启动）"
+        RUN="$STOCK"
+    fi
+    docker inspect "$NAME" >/dev/null 2>&1 || rm -f "$DATA/.haos_supervisor.cid"
+    printf '   正在创建/启动容器…\n'
+    setsid sh -c "sh '$RUN' > '$LOG' 2>&1" </dev/null >/dev/null 2>&1 &
+    i=0
+    while [ "$i" -lt 40 ]; do
+        sleep 3
+        i=$((i + 1))
+        if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME"; then
+            ok "$NAME 已启动（等了约 $((i * 3)) 秒）"
+            break
+        fi
+    done
+fi
+
+
+if [ -n "$USED_SRC" ]; then printf '来源：%s\n' "$USED_SRC"; fi
+docker images --format '{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}' 2>/dev/null \
+    | grep -F "$IMGREPO" | head -3
+
+printf '\n---- 当前容器 ----\n'
+docker ps -a --format '{{.Names}}\t{{.Status}}' | head -10
+
+printf '\n---- supervisor 最近日志 ----\n'
+if [ -f "$LOG" ]; then tail -n 12 "$LOG" 2>/dev/null; fi
+docker logs --tail 12 "$NAME" 2>&1 | tail -12
+
+
